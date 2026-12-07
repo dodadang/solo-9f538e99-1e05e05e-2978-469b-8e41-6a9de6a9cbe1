@@ -23,19 +23,79 @@ Accounting rules
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 
-from .data import FEATURE_DIM, N_BATCH, X_BATCH, Y_BATCH, N_CLASSES
+from .data import FEATURE_DIM, N_BATCH, N_CLASSES, X_BATCH, Y_BATCH
+from .deadline import Deadline, DeadlineExpired
 from .model import (
-    INPUT_OP, LAYER_WIDTHS, N_OPS, OP_KINDS, RESIDUAL_OPS, DROPOUT_P,
-    OpCache, act_bytes, dropout_mask, flatten_grads, init_params,
-    mask_bytes, op_backward, op_forward, softmax_xent,
+    DROPOUT_P,
+    INPUT_OP,
+    LAYER_WIDTHS,
+    N_OPS,
+    OP_KINDS,
+    RESIDUAL_OPS,
+    OpCache,
+    act_bytes,
+    dropout_mask,
+    flatten_grads,
+    init_params,
+    mask_bytes,
+    op_backward,
+    op_forward,
+    softmax_xent,
 )
 
 LOGITS_OP = N_OPS - 1
 GRAD_BYTES = N_BATCH * N_CLASSES * np.dtype(np.float64).itemsize
+
+# ---------------------------------------------------------------------------
+# Deadline hook seam
+# ---------------------------------------------------------------------------
+# Optional hook invoked at every operator boundary as ``hook(op_index, stage)``.
+# Production leaves this as None.  The deadline self-tests install a sleeping
+# hook so millisecond cut-offs are deterministic even though the real NumPy
+# operators finish in well under a millisecond.  The hook runs in the worker
+# thread that executes the order, so monkeypatching this module global is enough
+# for in-process TestClient requests.
+op_boundary_hook: Callable[[int, str], None] | None = None
+
+
+def _boundary(deadline: Deadline | None, stage: str, op_index: int) -> None:
+    """Cooperative deadline check, then the optional latency/test hook.
+
+    The check happens *before* the operator's work; a hook that blocks simulates
+    the current operator still executing when the deadline expires.  The expiry
+    is then observed at the next boundary, which is exactly the "let the current
+    operator finish, then stop the order" contract.
+    """
+    if deadline is not None:
+        deadline.check(stage, op_index)
+    hook = op_boundary_hook
+    if hook is not None:
+        hook(op_index, stage)
+
+
+def plan_bookkeeping(retained_ops: list[int]) -> tuple[list[int], list[int], list[int], int]:
+    """Canonical ``(requested, effective, implicit, retained_bytes)`` for a plan.
+
+    Shared by the simulator and the deadline response builder so a timeout slot
+    reports the same retention sets a completed run would have used.  Input ops
+    are assumed validated to ``[-1, N_OPS - 1]`` (the API validator guarantees
+    this; the runner keeps its own defensive invalid-op path).
+    """
+    requested = sorted({int(i) for i in retained_ops})
+    retained = set(requested) - {INPUT_OP}
+    residual_sources = set(RESIDUAL_OPS.values())
+    implicit = sorted(residual_sources - retained)
+    effective = sorted(retained | {INPUT_OP, LOGITS_OP} | residual_sources)
+    retained_bytes = int(
+        act_bytes(FEATURE_DIM)
+        + sum(act_bytes(LAYER_WIDTHS[k]) for k in effective if k >= 0)
+    )
+    return requested, effective, implicit, retained_bytes
 
 
 def mask_digest(mask: np.ndarray) -> str:
@@ -91,9 +151,14 @@ def _accumulate(target: dict[int, np.ndarray], a: int, v: np.ndarray) -> None:
     target[a] = target[a] + v if a in target else v
 
 
-def baseline_gradient(seed: int) -> tuple[np.ndarray, float, int]:
+def baseline_gradient(seed: int, deadline: Deadline | None = None) -> tuple[np.ndarray, float, int]:
     """Full retention, no recompute, charged with the same rules as schemes
-    (infinite budget).  Returns gradient, loss and peak bytes."""
+    (infinite budget).  Returns gradient, loss and peak bytes.
+
+    When a :class:`~app.deadline.Deadline` is supplied, operator boundaries
+    check it and raise :class:`DeadlineExpired` if the shared order deadline
+    has passed.
+    """
     params = init_params(seed)
     tracker = Tracker(10**30)  # reference run is not clipped
     acts: dict[int, np.ndarray] = {}
@@ -102,6 +167,7 @@ def baseline_gradient(seed: int) -> tuple[np.ndarray, float, int]:
     tracker.alloc(("act", INPUT_OP), act_bytes(FEATURE_DIM), INPUT_OP, "batch input")
     acts[INPUT_OP] = X_BATCH.copy()
     for i in range(N_OPS):
+        _boundary(deadline, "baseline_forward", i)
         mask = None
         if OP_KINDS[i] == "dropout":
             mask = dropout_mask(seed, i, acts[i - 1].shape)
@@ -116,6 +182,7 @@ def baseline_gradient(seed: int) -> tuple[np.ndarray, float, int]:
     g: dict[int, np.ndarray] = {LOGITS_OP: dlogits}
     tracker.phase = "backward"
     for j in range(LOGITS_OP, -1, -1):
+        _boundary(deadline, "baseline_backward", j)
         if OP_KINDS[j] == "dropout":
             # Same rule as schemes: a dropout mask needed for backward is
             # regenerated and charged as a temporary.
@@ -130,11 +197,11 @@ def baseline_gradient(seed: int) -> tuple[np.ndarray, float, int]:
 
 
 def run_scheme(seed: int, budget: int, retained_ops: list[int],
-               baseline_grad: np.ndarray) -> dict[str, Any]:
+               baseline_grad: np.ndarray,
+               deadline: Deadline | None = None) -> dict[str, Any]:
     params = init_params(seed)
     tracker = Tracker(budget)
     requested = sorted({int(i) for i in retained_ops})
-    retained = set(requested) - {INPUT_OP}
     if any(i < -1 or i >= N_OPS for i in requested):
         bad = sorted(i for i in requested if i < -1 or i >= N_OPS)
         valid = sorted(i for i in requested if -1 <= i < N_OPS)
@@ -143,9 +210,7 @@ def run_scheme(seed: int, budget: int, retained_ops: list[int],
                          f"retained_ops out of range [-1, {N_OPS - 1}]: {bad}"},
                         first_pass_masks={}, calls=0, checked={})
 
-    residual_sources = set(RESIDUAL_OPS.values())
-    implicit = sorted(residual_sources - retained)
-    effective = sorted(retained | {-1, LOGITS_OP} | residual_sources)
+    requested, effective, implicit, _retained_bytes = plan_bookkeeping(requested)
 
     first_masks: dict[int, str] = {}
     checked: dict[int, str] = {}
@@ -158,6 +223,7 @@ def run_scheme(seed: int, budget: int, retained_ops: list[int],
         acts[INPUT_OP] = X_BATCH.copy()
         tracker.alloc(("act", INPUT_OP), act_bytes(FEATURE_DIM), INPUT_OP, "batch input")
         for i in range(N_OPS):
+            _boundary(deadline, "first_forward", i)
             mask = None
             if OP_KINDS[i] == "dropout":
                 # Generate once, digest it, and reuse it for the forward: no
@@ -175,6 +241,9 @@ def run_scheme(seed: int, budget: int, retained_ops: list[int],
     except BudgetExceeded as exc:
         return _failure(requested, effective, implicit, tracker, budget,
                         _budget_failure(exc), first_masks, 0, loss, checked=checked)
+    except DeadlineExpired as exc:
+        return _timeout_failure(requested, effective, implicit, tracker, budget,
+                                exc, first_masks, 0, loss, checked=checked)
 
     # ------------------------------- backward -----------------------------
     tracker.phase = "backward"
@@ -192,6 +261,7 @@ def run_scheme(seed: int, budget: int, retained_ops: list[int],
         while i >= 0:
             if (i - 1) in checkpoints:
                 # Standalone: op i's input is already resident.
+                _boundary(deadline, "replay_backward", i)
                 mask = None
                 if OP_KINDS[i] == "dropout":
                     mask = regenerate(i)
@@ -211,6 +281,7 @@ def run_scheme(seed: int, budget: int, retained_ops: list[int],
             seg_masks: dict[int, np.ndarray] = {}
             try:
                 for j in range(c + 1, i):
+                    _boundary(deadline, "replay_recompute", j)
                     mask = None
                     if OP_KINDS[j] == "dropout":
                         mask = regenerate(j)
@@ -227,6 +298,7 @@ def run_scheme(seed: int, budget: int, retained_ops: list[int],
                                   f"recomputed activation {j}")
 
                 for j in range(i, c, -1):
+                    _boundary(deadline, "replay_backward", j)
                     # Recomputed range is c+1..i-1, so op i's input is either
                     # the last recomputed activation or the checkpoint c.
                     x = seg_acts[j - 1] if j - 1 > c else acts[c]
@@ -254,6 +326,9 @@ def run_scheme(seed: int, budget: int, retained_ops: list[int],
         return _failure(requested, effective, implicit, tracker, budget,
                         _budget_failure(exc), first_masks, recomputed_ops, loss,
                         checked=checked)
+    except DeadlineExpired as exc:
+        return _timeout_failure(requested, effective, implicit, tracker, budget,
+                                exc, first_masks, recomputed_ops, loss, checked=checked)
 
     grad = flatten_grads(grads)
     abs_diff = float(np.max(np.abs(grad - baseline_grad)))
@@ -293,6 +368,54 @@ def _budget_failure(exc: BudgetExceeded) -> dict:
         "attempted_bytes": int(exc.attempted),
         "budget_bytes": int(exc.budget),
         "over_by_bytes": int(exc.attempted - exc.budget),
+    }
+
+
+def _timeout_failure(requested, effective, implicit, tracker, budget,
+                     exc: DeadlineExpired, first_pass_masks, calls,
+                     loss=None, checked=None) -> dict:
+    """Result dict for a scheme stopped by the shared order deadline.
+
+    This is the runner-level view (used by direct callers and by the worker
+    thread).  Through the HTTP API the deadline packet is usually assembled at
+    the cutoff before the worker reaches this builder, so the endpoint's
+    snapshot builder synthesises the equivalent slot; any result the worker
+    publishes later is treated as late and discarded.
+    """
+    checked = checked or {}
+    # Masks verified before the cut-off still count; an incomplete replay is
+    # reported as a partial agreement, never as a pass.
+    partial_ok = (all(checked[k] == first_pass_masks[k] for k in checked)
+                  if checked else None)
+    detail = {
+        "reason": "deadline_timeout",
+        "message": (f"the shared {exc.deadline_ms} ms order deadline expired during "
+                    f"{exc.stage} (op {exc.op_index}) after {exc.elapsed_ms:.1f} ms; "
+                    f"the scheme stopped at the next operator boundary and its "
+                    f"partial result is not a candidate configuration"),
+        "phase": exc.stage,
+        "op_index": int(exc.op_index) if exc.op_index is not None else None,
+        "deadline_ms": int(exc.deadline_ms),
+        "elapsed_ms": round(float(exc.elapsed_ms), 3),
+    }
+    return {
+        "status": "timeout",
+        "retained_ops": requested,
+        "effective_retained_ops": sorted(effective),
+        "implicit_residual_retained_ops": implicit,
+        "retained_bytes": int(act_bytes(FEATURE_DIM) + sum(
+            act_bytes(LAYER_WIDTHS[k]) for k in effective if isinstance(k, int) and 0 <= k < N_OPS)),
+        "peak_bytes": int(tracker.peak),
+        "budget_bytes": int(budget),
+        "within_budget": False,
+        "extra_forward_layer_calls": int(calls),
+        "mask_replay": {"layers_checked": sorted(checked),
+                        "digests_match_first_pass": partial_ok,
+                        "first_pass_digests": {str(k): v for k, v in sorted(first_pass_masks.items())}},
+        "gradient_check": None,
+        "loss": None if loss is None else float(loss),
+        "gradient_l2_norm": None,
+        "failure": detail,
     }
 
 
